@@ -46,6 +46,26 @@ In-channel commands (handled locally, never reach the `cursor-agent` CLI):
   - `/model claude-opus-5-5*` — a pattern (`*`, `?`) only lists, never sets
   - `/model default` — back to the default. Stored in `WORK_DIR/.cursor-agent.json`.
 
+## Showing images
+
+The agent marks images it wants the user to see; the plugin uploads exactly those files to Core
+(`POST /api/upload`) and sends only their ids with the reply. The app fetches the picture itself when it
+needs it (message metadata never contains image data).
+
+- an `sijba-attach` block, one path per line:
+
+  ````
+  ```sijba-attach
+  path/to/image.png
+  ```
+  ````
+- or a markdown image with a local path: `![caption](path/to/image.png)`
+
+Only png/jpg/gif/webp files inside `WORK_DIR` (symlinks resolved), up to 20 MB, at most 6 per reply;
+URLs and paths outside the project folder are ignored. The marker is removed from the visible text.
+A fresh Cursor session gets a short hint about this in front of its first prompt (`SESSION_HINT`), an
+already running session only after `/reset`.
+
 ## Cursor CLI requirements
 
 - Cursor must be installed and in PATH (or set `CURSOR_CMD`)
