@@ -59,7 +59,7 @@ needs it (message metadata never contains image data).
   path/to/image.png
   ```
   ````
-- or a markdown image with a local path: `![caption](path/to/image.png)`
+- or a markdown image with a local path: `![caption](path/to/image.png)` (markdown images inside code are examples and are not sent)
 
 Only png/jpg/gif/webp files inside `WORK_DIR` (symlinks resolved), up to 20 MB, at most 6 per reply;
 URLs and paths outside the project folder are ignored. The marker is removed from the visible text.

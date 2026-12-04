@@ -338,12 +338,18 @@ def _resolve_image(raw: str, work_dir: Path) -> Path | None:
     return None
 
 
+_CODE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+
+
 def _extract_images(text: str, work_dir: Path) -> tuple[str, list[Path]]:
-    """(text without the sijba-attach blocks, images named by blocks and markdown images)."""
+    """(text without the sijba-attach blocks and the attached markdown images, the images to upload).
+
+    Markdown images inside code (a fenced block or `inline code`) are examples the agent is *showing*,
+    not images it wants to send, so they are left alone."""
     raw: list[str] = []
     for m in _ATTACH_BLOCK_RE.finditer(text or ""):
         raw += [ln for ln in m.group(1).splitlines() if ln.strip()]
-    text = _ATTACH_BLOCK_RE.sub("", text or "").strip()
+    text = _ATTACH_BLOCK_RE.sub("", text or "")
     seen: dict[Path, None] = {}
     for r in raw:
         p = _resolve_image(r, work_dir)
@@ -357,7 +363,9 @@ def _extract_images(text: str, work_dir: Path) -> tuple[str, list[Path]]:
             return ""
         return m.group(0)
 
-    text = re.sub(r"\n{3,}", "\n\n", _MD_IMAGE_RE.sub(_md, text)).strip()
+    parts = _CODE_RE.split(text)  # odd entries are the code segments
+    text = "".join(part if i % 2 else _MD_IMAGE_RE.sub(_md, part) for i, part in enumerate(parts))
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return text, list(seen)[:MAX_IMAGES_PER_REPLY]
 
 
