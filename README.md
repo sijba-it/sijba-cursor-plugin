@@ -79,6 +79,13 @@ and exits 1. The plugin then retries the turn **once**, resuming exactly the ses
 start (5s)` alone is only a warning and not treated as a failure. Logs of the service itself:
 `~/.grok/agent-host/daemon-logs/`; `CURSOR_ARGS="--debug-file /tmp/grok-debug.log"` makes the CLI write its own.
 
+## Live messages while a turn runs
+
+While the agent works, the plugin streams what it does into the channel: the text it writes, one line per tool
+call (`_[shell: ...]_`, `_[read: file]_`) and, with the grok-based CLI, one short line with its reasoning
+(`_[thinking: ...]_`). That CLI also repeats each finished paragraph as a whole after its pieces; the repeat is
+left out, so the live text is not shown twice.
+
 ## Turn limits
 
 A turn is stopped when the CLI goes **quiet**, not for being long: an agent legitimately works for many minutes

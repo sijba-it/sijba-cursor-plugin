@@ -542,8 +542,11 @@ class CursorSession:
             stderr_buf = bytearray()
             last_output = time.monotonic()  # any sign of life from the CLI
 
+            think_buf: list[str] = []   # reasoning of the grok-based CLI, shown as one short line per block
+            msg_text = ""               # text streamed so far for the current assistant message
+
             async def _pump_stdout() -> None:
-                nonlocal final_text, model, usage, last_output
+                nonlocal final_text, model, usage, last_output, msg_text
                 async for line in _iter_json_lines(proc.stdout):
                     last_output = time.monotonic()
                     try:
@@ -559,9 +562,24 @@ class CursorSession:
                             continue
                         for part in event.get("message", {}).get("content", []):
                             delta = part.get("text", "")
-                            if delta and on_chunk:
+                            if not delta:
+                                continue
+                            if msg_text and delta.strip() == msg_text.strip():
+                                msg_text = ""   # the complete message again after its pieces (grok-based CLI)
+                                continue
+                            msg_text += delta
+                            if on_chunk:
                                 await on_chunk(_truncate(delta))
+                    elif etype == "thinking":
+                        if event.get("subtype") == "delta":
+                            think_buf.append(event.get("text", ""))
+                        elif event.get("subtype") == "completed":
+                            thought = " ".join("".join(think_buf).split())
+                            think_buf.clear()
+                            if thought and on_chunk:
+                                await on_chunk(f"\n_[thinking: {thought[:240]}{'…' if len(thought) > 240 else ''}]_\n")
                     elif etype == "tool_call" and event.get("subtype") == "started":
+                        msg_text = ""
                         tool_call = event.get("tool_call") or {}
                         if on_chunk:
                             await on_chunk(f"\n_[{_describe_tool_call(tool_call)}]_\n")
