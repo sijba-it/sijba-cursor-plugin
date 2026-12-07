@@ -86,6 +86,16 @@ call (`_[shell: ...]_`, `_[read: file]_`) and, with the grok-based CLI, one shor
 (`_[thinking: ...]_`) plus, when the agent keeps a task list, where it is (`_[todo 1/3 ▶ current step]_`). That CLI also repeats each finished paragraph as a whole after its pieces; the repeat is
 left out, so the live text is not shown twice.
 
+## Reconnects and busy sessions
+
+- A turn that is running when the connection to Core drops (Core restart, network) **carries on**; the plugin
+  keeps its worker across reconnects and a cancelled turn always ends its `cursor-agent` (no orphan process
+  holding the conversation open). If the connection changed during the turn, the answer goes out as a post into
+  the channel's thread, because Core has forgotten the envelope after a restart.
+- `Couldn't create session: session ... is open in another grok process (pid N)`: the conversation is fine, another
+  process still holds it. The plugin waits for that process (up to `CURSOR_BUSY_WAIT`, default 900 s) and tries
+  again; if it is still busy it says so and **keeps** the conversation (it is not reset).
+
 ## Turn limits
 
 A turn is stopped when the CLI goes **quiet**, not for being long: an agent legitimately works for many minutes

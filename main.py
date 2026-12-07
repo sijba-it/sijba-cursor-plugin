@@ -148,6 +148,23 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # "This session stopped unexpectedly. Run `grok --resume <id>` to continue it." and exits 1.
 _SERVICE_DIED_RE = re.compile(r"stopped unexpectedly|background service (?:died|exited|crashed)", re.IGNORECASE)
 _RESUME_ID_RE = re.compile(r"--resume[ =]+([A-Za-z0-9_-]{8,64})")
+# "Couldn't create session: session '<id>' is open in another grok process (pid N)": the conversation is fine,
+# another process (often an abandoned earlier turn) still holds it. Wait for that process, then try again.
+_SESSION_BUSY_RE = re.compile(r"open in another \w+ process \(pid (\d+)\)")
+BUSY_WAIT_SECONDS = int(os.environ.get("CURSOR_BUSY_WAIT", "900") or 900)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie is as good as gone
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
 
 
 def saved_session_id() -> str | None:
@@ -547,7 +564,7 @@ class CursorSession:
         the turn is tried once more, resuming the very session the error names - nothing was lost."""
         result = await self._send_once(text, request_id, on_chunk, first_attempt=True)
         if result.pop("_retry", False):
-            _log("cursor-agent's background service died during the turn - retrying once")
+            _log("cursor-agent could not run the turn (background service died / session busy) - retrying once")
             result = await self._send_once(text, request_id, on_chunk, first_attempt=False)
         result.pop("_retry", None)
         return result
@@ -682,6 +699,22 @@ class CursorSession:
             # instead of a mystifying "(no output)", and drop the session id so
             # the next turn starts clean rather than re-resuming a bad state.
             if proc.returncode != 0 and not final_text:
+                busy = _SESSION_BUSY_RE.search(stderr_text)
+                if busy:
+                    pid = int(busy.group(1))
+                    if first_attempt:
+                        _log(f"session is open in another process (pid {pid}) - waiting for it")
+                        if on_chunk:
+                            await on_chunk(f"\n_[the conversation is still open in another process (pid {pid}) - waiting for it]_\n")
+                        waited = 0
+                        while _pid_alive(pid) and waited < BUSY_WAIT_SECONDS:
+                            await asyncio.sleep(2)
+                            waited += 2
+                        return {"_retry": True, "text": "", "request_id": request_id, "model": model}
+                    # still busy after waiting: report it, but keep the conversation
+                    return {"text": f"Error: the conversation is still open in another process (pid {pid}). "
+                                    f"Close it (kill {pid}) and send the message again - nothing was lost.",
+                            "request_id": request_id, "model": model}
                 if first_attempt and _SERVICE_DIED_RE.search(stderr_text):
                     # The CLI says which session to resume; keep it instead of throwing the context away.
                     m = _RESUME_ID_RE.search(stderr_text)
@@ -701,6 +734,14 @@ class CursorSession:
                 }
 
             return {"text": final_text or "(no output)", "request_id": request_id, "model": model, "usage": usage}
+        except asyncio.CancelledError:
+            if proc and proc.returncode is None:
+                proc.kill()  # never leave an orphan holding the session open
+            pending_pump = locals().get("pump")
+            if pending_pump is not None:
+                pending_pump.cancel()
+                await asyncio.gather(pending_pump, return_exceptions=True)
+            raise
         except (_TurnTimeout, asyncio.TimeoutError) as exc:
             if proc and proc.returncode is None:
                 proc.kill()
@@ -783,6 +824,7 @@ class PluginClient:
         # dropped follow-up messages when the socket then died.
         self._msg_queue: asyncio.Queue = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
+        self._epoch = 0  # counts connections: a turn that spans a reconnect answers with a post (see below)
         # envelope_id -> Event (set when the turn finishes). Lets a Core
         # redelivery wait for the in-flight turn instead of double-running.
         self._inflight: dict[str, asyncio.Event] = {}
@@ -800,6 +842,7 @@ class PluginClient:
             additional_headers={"Authorization": f"Bearer {SIJBA_TOKEN}"},
         )
         _log("Connected!")
+        self._epoch += 1
 
         await self.ws.send(json.dumps({
             "type": "register",
@@ -819,17 +862,11 @@ class PluginClient:
             },
         }))
         self._reconnect_backoff = 5
-        self._worker_task = asyncio.create_task(self._message_worker())
-        try:
-            await self.message_loop()
-        finally:
-            if self._worker_task is not None:
-                self._worker_task.cancel()
-                try:
-                    await self._worker_task
-                except asyncio.CancelledError:
-                    pass
-                self._worker_task = None
+        # The worker outlives the connection: a turn that is running when the socket drops (Core restart,
+        # network) must carry on and answer through the new connection, not be abandoned half way.
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self._message_worker())
+        await self.message_loop()
 
     async def _message_worker(self) -> None:
         while True:
@@ -876,15 +913,33 @@ class PluginClient:
             oldest = next(iter(self._completed_replies))
             self._completed_replies.pop(oldest, None)
 
+    async def _send_ws(self, payload: dict) -> None:
+        """Send over the current connection; if it is down, wait for the reconnect (up to ~2 min)."""
+        data = json.dumps(payload)
+        for attempt in range(60):
+            try:
+                await self.ws.send(data)
+                return
+            except Exception as exc:
+                if attempt == 0:
+                    _log(f"message not sent yet ({exc}) - waiting for the connection")
+                await asyncio.sleep(2)
+        _log("Failed to send message: connection did not come back")
+
     async def _reply(self, channel_id: str, envelope_id: str, text: str, attachments: list | None = None) -> None:
-        try:
-            await self.ws.send(json.dumps({
-                "type": "reply", "channel": channel_id, "envelope_id": envelope_id,
-                "text": text, "continue": True,
-                **({"attachments": attachments} if attachments else {}),
-            }))
-        except Exception as exc:
-            _log(f"Failed to send reply: {exc}")
+        await self._send_ws({
+            "type": "reply", "channel": channel_id, "envelope_id": envelope_id,
+            "text": text, "continue": True,
+            **({"attachments": attachments} if attachments else {}),
+        })
+
+    async def _post_answer(self, channel_id: str, text: str, attachments: list | None = None) -> None:
+        """The answer of a turn that outlived a Core restart: Core no longer knows the envelope, so a plain
+        reply would be dropped. A post puts it into this channel's thread (persisted and live)."""
+        await self._send_ws({
+            "type": "post", "channel": channel_id, "role": "bot", "text": text, "source": "cursor",
+            **({"attachments": attachments} if attachments else {}),
+        })
 
     async def _handle_kill(self, msg: dict) -> None:
         """See message_loop — runs outside _msg_queue so it takes effect
@@ -1098,6 +1153,7 @@ class PluginClient:
 
         _log(f"handling envelope={envelope_id} text={text[:120]!r}")
         self._request_id += 1
+        start_epoch = self._epoch  # connection this turn started on
         response: dict = {}
         try:
             response = await self.session.send(text, request_id=self._request_id, on_chunk=_on_chunk)
@@ -1126,7 +1182,10 @@ class PluginClient:
         reply_text, image_paths = _extract_images(reply_text, WORK_DIR)
         images = await _upload_images(image_paths)
         self._remember_reply(envelope_id, reply_text)
-        await self._reply(channel_id, envelope_id, reply_text, images)
+        if self._epoch != start_epoch:
+            await self._post_answer(channel_id, reply_text, images)
+        else:
+            await self._reply(channel_id, envelope_id, reply_text, images)
 
     async def run_forever(self):
         loop = asyncio.get_event_loop()
@@ -1159,6 +1218,12 @@ class PluginClient:
                 pass
             self._reconnect_backoff = min(self._reconnect_backoff * 2, 300)
 
+        if self._worker_task is not None:
+            self._worker_task.cancel()  # kills a running cursor-agent (see _send_once)
+            try:
+                await self._worker_task
+            except asyncio.CancelledError:
+                pass
         await self.session.close()
         _log("Shutdown complete")
 
