@@ -132,6 +132,10 @@ def _save_config(cfg: dict) -> None:
 # (or a move to another host together with ~/.cursor/chats/<md5 of the path>/<id>) resumes the same
 # conversation instead of starting a new one. /reset and a failed resume clear it.
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+# The unified (grok) CLI starts a background service; when it dies under a running turn the CLI prints
+# "This session stopped unexpectedly. Run `grok --resume <id>` to continue it." and exits 1.
+_SERVICE_DIED_RE = re.compile(r"stopped unexpectedly|background service (?:died|exited|crashed)", re.IGNORECASE)
+_RESUME_ID_RE = re.compile(r"--resume[ =]+([A-Za-z0-9_-]{8,64})")
 
 
 def saved_session_id() -> str | None:
@@ -490,6 +494,16 @@ class CursorSession:
         return killed
 
     async def send(self, text: str, request_id: int, on_chunk=None) -> dict:
+        """One turn. If the CLI's background service dies under it ("This session stopped unexpectedly"),
+        the turn is tried once more, resuming the very session the error names - nothing was lost."""
+        result = await self._send_once(text, request_id, on_chunk, first_attempt=True)
+        if result.pop("_retry", False):
+            _log("cursor-agent's background service died during the turn - retrying once")
+            result = await self._send_once(text, request_id, on_chunk, first_attempt=False)
+        result.pop("_retry", None)
+        return result
+
+    async def _send_once(self, text: str, request_id: int, on_chunk=None, first_attempt: bool = True) -> dict:
         cmd = [CURSOR_CMD, "-p", "--force", "--output-format", "stream-json", "--stream-partial-output"]
         if self.cursor_session_id:
             cmd += ["--resume", self.cursor_session_id]
@@ -569,6 +583,14 @@ class CursorSession:
             # instead of a mystifying "(no output)", and drop the session id so
             # the next turn starts clean rather than re-resuming a bad state.
             if proc.returncode != 0 and not final_text:
+                if first_attempt and _SERVICE_DIED_RE.search(stderr_text):
+                    # The CLI says which session to resume; keep it instead of throwing the context away.
+                    m = _RESUME_ID_RE.search(stderr_text)
+                    if m:
+                        self.cursor_session_id = m.group(1)
+                        save_session_id(m.group(1))
+                    _log(f"invocation failed (exit {proc.returncode}): {stderr_text.splitlines()[-1][:200] if stderr_text else ''}")
+                    return {"_retry": True, "text": "", "request_id": request_id, "model": model}
                 self.cursor_session_id = None
                 save_session_id(None)
                 detail = stderr_text or f"exited {proc.returncode}, no output"

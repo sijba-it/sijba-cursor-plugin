@@ -70,6 +70,15 @@ URLs and paths outside the project folder are ignored. The marker is removed fro
 A fresh Cursor session gets a short hint about this in front of its first prompt (`SESSION_HINT`), an
 already running session only after `/reset`.
 
+## Robustness: the CLI's background service
+
+The newer unified (grok-based) `cursor-agent` starts a background service. When that service dies while a
+turn is running, the CLI prints `This session stopped unexpectedly. Run grok --resume <id> to continue it.`
+and exits 1. The plugin then retries the turn **once**, resuming exactly the session named in the message
+(no context lost) before it reports an error. The line `grok: still waiting for Grok's background service to
+start (5s)` alone is only a warning and not treated as a failure. Logs of the service itself:
+`~/.grok/agent-host/daemon-logs/`; `CURSOR_ARGS="--debug-file /tmp/grok-debug.log"` makes the CLI write its own.
+
 ## Cursor CLI requirements
 
 - Cursor must be installed and in PATH (or set `CURSOR_CMD`)
