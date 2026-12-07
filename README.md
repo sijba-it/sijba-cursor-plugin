@@ -38,6 +38,10 @@ In-channel commands (handled locally, never reach the `cursor-agent` CLI):
 - `/reset` — drop the remembered `cursor-agent` session id; the next turn
   omits `--resume` and starts a brand-new conversation. No prior context;
   doesn't touch the registry or the sijba channel.
+- `/session [id]` — show the conversation this project continues, or continue another one (a
+  `cursor-agent` chat id, see `cursor-agent ls`). The id is kept in `WORK_DIR/.cursor-agent.json`, so the
+  conversation survives a restart of the plugin; `/reset` and a failed resume clear it. To move an agent to
+  another host copy `~/.cursor/chats/<md5 of the project path>/<id>` and the project folder, then `/session <id>`.
 - `/log [n]` — last `n` (default 10) of this process's own log lines.
 - `/model [name]` — one command for everything:
   - `/model` — current model + an overview of the account's models by family

@@ -128,6 +128,29 @@ def _save_config(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
 
 
+# The cursor-agent conversation this project continues. Kept in CONFIG_PATH so a restart of the plugin
+# (or a move to another host together with ~/.cursor/chats/<md5 of the path>/<id>) resumes the same
+# conversation instead of starting a new one. /reset and a failed resume clear it.
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def saved_session_id() -> str | None:
+    sid = _load_config().get("session_id")
+    return sid if isinstance(sid, str) and _SESSION_ID_RE.match(sid) else None
+
+
+def save_session_id(sid: str | None) -> None:
+    try:
+        cfg = _load_config()
+        if sid:
+            cfg["session_id"] = sid
+        else:
+            cfg.pop("session_id", None)
+        _save_config(cfg)
+    except OSError as exc:
+        _log(f"could not save session id to {CONFIG_PATH}: {exc}")
+
+
 def current_model() -> str:
     """Empty string means "no --model flag" — cursor-agent picks its own
     default (whatever the account's normally-selected model is), same as
@@ -437,17 +460,21 @@ class CursorSession:
 
     def __init__(self, work_dir: Path):
         self.work_dir = work_dir
-        self.cursor_session_id: str | None = None
+        self.cursor_session_id: str | None = saved_session_id()
         self.current_proc: asyncio.subprocess.Process | None = None
 
     async def start(self):
-        _log("Cursor session ready (conversation mode)")
+        if self.cursor_session_id:
+            _log(f"Cursor session ready (conversation mode) - resuming saved session {self.cursor_session_id}")
+        else:
+            _log("Cursor session ready (conversation mode)")
 
     async def reset(self) -> None:
         """Drop the remembered cursor-agent session id — the next turn omits
         --resume, so cursor-agent starts a brand-new conversation instead of
         continuing the old one."""
         self.cursor_session_id = None
+        save_session_id(None)
         _log("Cursor session reset")
 
     async def kill(self) -> bool:
@@ -513,8 +540,10 @@ class CursorSession:
                     elif etype == "result":
                         final_text = _truncate(event.get("result", ""))
                         usage = event.get("usage") or {}
-                        if event.get("session_id"):
-                            self.cursor_session_id = event["session_id"]
+                        sid = event.get("session_id")
+                        if sid and sid != self.cursor_session_id:
+                            self.cursor_session_id = sid
+                            save_session_id(sid)
 
             async def _pump_stderr() -> None:
                 while True:
@@ -541,6 +570,7 @@ class CursorSession:
             # the next turn starts clean rather than re-resuming a bad state.
             if proc.returncode != 0 and not final_text:
                 self.cursor_session_id = None
+                save_session_id(None)
                 detail = stderr_text or f"exited {proc.returncode}, no output"
                 _log(f"invocation failed (exit {proc.returncode}) — session reset")
                 return {
@@ -834,6 +864,23 @@ class PluginClient:
             await self.ws.close()
             return True
 
+        if cmd == "session":
+            arg = rest.strip()
+            sid = self.session.cursor_session_id
+            if not arg:
+                reply = (f"Session {sid} (kept in {CONFIG_PATH.name}, survives restarts). "
+                         f"On another host: cursor-agent --resume {sid}") if sid else \
+                        "No session yet - the next message starts one. /session <id> continues an existing one."
+            elif _SESSION_ID_RE.match(arg):
+                self.session.cursor_session_id = arg
+                save_session_id(arg)
+                reply = f"Session set to {arg} - the next message continues it."
+            else:
+                reply = "Usage: /session [<id>] - the id is a cursor-agent chat id (see `cursor-agent ls`)."
+            self._remember_reply(envelope_id, reply)
+            await self._reply(channel_id, envelope_id, reply)
+            return True
+
         if cmd == "reset":
             await self.session.reset()
             self.session_started = False
@@ -848,7 +895,7 @@ class PluginClient:
             # handled above, locally, precisely because passing it straight
             # through would hit this same hang.
             reply = (
-                "Unsupported here: /archive, /pause, /reset, /kill, /model [name], /log [n]. "
+                "Unsupported here: /archive, /pause, /reset, /kill, /session [id], /model [name], /log [n]. "
                 "Anything else — just plain text."
             )
             self._remember_reply(envelope_id, reply)
