@@ -466,6 +466,43 @@ def _describe_tool_call(tool_call: dict) -> str:
     return "tool"
 
 
+def _function_call(tool_call: dict) -> tuple[str | None, dict]:
+    """The grok-based CLI reports many tools as {"function": {"name", "arguments": "<json>"}}."""
+    f = tool_call.get("function")
+    if not isinstance(f, dict):
+        return None, {}
+    try:
+        args = json.loads(f.get("arguments") or "{}")
+    except ValueError:
+        args = {}
+    return (f.get("name") or "tool"), (args if isinstance(args, dict) else {})
+
+
+def _describe_function(name: str, args: dict) -> str:
+    detail = next((str(args[k]) for k in ("file_path", "path", "command", "query", "pattern", "url",
+                                          "description", "glob_pattern") if args.get(k)), "")
+    detail = " ".join(detail.split())[:100]
+    return f"{name}: {detail}" if detail else name
+
+
+def _todo_progress(todos: dict, args: dict) -> str | None:
+    """Keep the agent's task list (merge=true sends only the changed items) and say where it is."""
+    items = args.get("todos")
+    if not isinstance(items, list):
+        return None
+    if not args.get("merge"):
+        todos.clear()
+    for it in items:
+        if isinstance(it, dict) and it.get("id") is not None:
+            todos.setdefault(str(it["id"]), {}).update({k: it[k] for k in ("content", "status") if k in it})
+    total = len(todos)
+    done = sum(1 for t in todos.values() if t.get("status") == "completed")
+    active = [str(t.get("content", "")) for t in todos.values() if t.get("status") == "in_progress"]
+    if active:
+        return f"todo {done}/{total} ▶ {' · '.join(active)[:140]}"
+    return f"todo {done}/{total}" + (" ✓ all done" if total and done == total else "")
+
+
 class CursorSession:
     """One sijba channel's ongoing Cursor conversation.
 
@@ -544,6 +581,7 @@ class CursorSession:
 
             think_buf: list[str] = []   # reasoning of the grok-based CLI, shown as one short line per block
             msg_text = ""               # text streamed so far for the current assistant message
+            todos: dict = {}            # the agent's task list, to show which step is in progress
 
             async def _pump_stdout() -> None:
                 nonlocal final_text, model, usage, last_output, msg_text
@@ -581,8 +619,17 @@ class CursorSession:
                     elif etype == "tool_call" and event.get("subtype") == "started":
                         msg_text = ""
                         tool_call = event.get("tool_call") or {}
-                        if on_chunk:
-                            await on_chunk(f"\n_[{_describe_tool_call(tool_call)}]_\n")
+                        fname, fargs = _function_call(tool_call)
+                        if fname == "todo_write":
+                            note = _todo_progress(todos, fargs)
+                        elif fname == "search_tool":
+                            note = None  # tool discovery, nothing the user needs to see
+                        elif fname:
+                            note = _describe_function(fname, fargs)
+                        else:
+                            note = _describe_tool_call(tool_call)
+                        if note and on_chunk:
+                            await on_chunk(f"\n_[{note}]_\n")
                     elif etype == "result":
                         final_text = _truncate(event.get("result", ""))
                         usage = event.get("usage") or {}

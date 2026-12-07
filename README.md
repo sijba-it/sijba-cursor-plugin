@@ -83,7 +83,7 @@ start (5s)` alone is only a warning and not treated as a failure. Logs of the se
 
 While the agent works, the plugin streams what it does into the channel: the text it writes, one line per tool
 call (`_[shell: ...]_`, `_[read: file]_`) and, with the grok-based CLI, one short line with its reasoning
-(`_[thinking: ...]_`). That CLI also repeats each finished paragraph as a whole after its pieces; the repeat is
+(`_[thinking: ...]_`) plus, when the agent keeps a task list, where it is (`_[todo 1/3 ▶ current step]_`). That CLI also repeats each finished paragraph as a whole after its pieces; the repeat is
 left out, so the live text is not shown twice.
 
 ## Turn limits
