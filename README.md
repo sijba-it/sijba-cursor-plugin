@@ -79,6 +79,13 @@ and exits 1. The plugin then retries the turn **once**, resuming exactly the ses
 start (5s)` alone is only a warning and not treated as a failure. Logs of the service itself:
 `~/.grok/agent-host/daemon-logs/`; `CURSOR_ARGS="--debug-file /tmp/grok-debug.log"` makes the CLI write its own.
 
+## Turn limits
+
+A turn is stopped when the CLI goes **quiet**, not for being long: an agent legitimately works for many minutes
+(installing packages, building a model). `CURSOR_IDLE_TIMEOUT` (default 1200 s) is the time without any output
+from the CLI, `CURSOR_MAX_TURN` (default 14400 s) a hard cap on one turn. Before, every turn was cut off after a
+flat 600 s. After a timeout the conversation is kept: just send a message to continue.
+
 ## Cursor CLI requirements
 
 - Cursor must be installed and in PATH (or set `CURSOR_CMD`)

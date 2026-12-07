@@ -128,6 +128,18 @@ def _save_config(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
 
 
+# A turn is cut off when it goes quiet, not for being long: an agent legitimately works for many minutes
+# (installing packages, building a model). IDLE = seconds without any output from the CLI, MAX = hard cap
+# on one turn. (It used to be a flat 600 s per turn, which ended real work half way.)
+IDLE_TIMEOUT = max(30, int(os.environ.get("CURSOR_IDLE_TIMEOUT", "1200") or 1200))
+MAX_TURN_SECONDS = max(60, int(os.environ.get("CURSOR_MAX_TURN", "14400") or 14400))
+_POLL_SECONDS = 2.0
+
+
+class _TurnTimeout(Exception):
+    pass
+
+
 # The cursor-agent conversation this project continues. Kept in CONFIG_PATH so a restart of the plugin
 # (or a move to another host together with ~/.cursor/chats/<md5 of the path>/<id>) resumes the same
 # conversation instead of starting a new one. /reset and a failed resume clear it.
@@ -528,10 +540,12 @@ class CursorSession:
             model = "?"
             usage: dict = {}
             stderr_buf = bytearray()
+            last_output = time.monotonic()  # any sign of life from the CLI
 
             async def _pump_stdout() -> None:
-                nonlocal final_text, model, usage
+                nonlocal final_text, model, usage, last_output
                 async for line in _iter_json_lines(proc.stdout):
+                    last_output = time.monotonic()
                     try:
                         event = json.loads(line)
                     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -561,12 +575,32 @@ class CursorSession:
 
             async def _pump_stderr() -> None:
                 while True:
+                    nonlocal last_output
                     chunk = await proc.stderr.read(4096)
                     if not chunk:
                         break
+                    last_output = time.monotonic()
                     stderr_buf.extend(chunk)
 
-            await asyncio.wait_for(asyncio.gather(_pump_stdout(), _pump_stderr()), timeout=600)
+            pump = asyncio.ensure_future(asyncio.gather(_pump_stdout(), _pump_stderr()))
+            started = time.monotonic()
+            why = ""
+            while True:
+                done, _ = await asyncio.wait({pump}, timeout=_POLL_SECONDS)
+                if done:
+                    pump.result()
+                    break
+                now = time.monotonic()
+                if now - last_output > IDLE_TIMEOUT:
+                    why = f"no output for {IDLE_TIMEOUT}s"
+                    break
+                if now - started > MAX_TURN_SECONDS:
+                    why = f"turn longer than {MAX_TURN_SECONDS}s"
+                    break
+            if why:
+                pump.cancel()
+                await asyncio.gather(pump, return_exceptions=True)  # collect the cancellation, no stray warning
+                raise _TurnTimeout(why)
             await proc.wait()
 
             stderr_text = bytes(stderr_buf).decode(errors="replace").strip()
@@ -602,10 +636,12 @@ class CursorSession:
                 }
 
             return {"text": final_text or "(no output)", "request_id": request_id, "model": model, "usage": usage}
-        except asyncio.TimeoutError:
+        except (_TurnTimeout, asyncio.TimeoutError) as exc:
             if proc and proc.returncode is None:
                 proc.kill()
-            return {"text": "Error: Cursor timeout (600s)", "request_id": request_id}
+            _log(f"turn stopped: {exc or 'timeout'}")
+            return {"text": f"Error: Cursor timeout ({exc or 'timeout'}) - the conversation is kept, send a message to continue",
+                    "request_id": request_id}
         except Exception as exc:
             if proc and proc.returncode is None:
                 proc.kill()
