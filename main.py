@@ -128,6 +128,46 @@ def _save_config(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
 
 
+# On a small host (2 GB) several agents running a turn at once starve each other of memory: every
+# cursor-agent turn needs a few hundred MB. CURSOR_MAX_PARALLEL=N lets at most N turns run at the same
+# time on this machine (all plugin processes of this user share the slots through lock files); the
+# others wait their turn. 0 (default) = no limit.
+MAX_PARALLEL = max(0, int(os.environ.get("CURSOR_MAX_PARALLEL", "0") or 0))
+
+
+async def acquire_run_slot(on_wait=None):
+    """Wait for a free run slot (file lock); returns the open file to hold, or None when unlimited."""
+    if not MAX_PARALLEL:
+        return None
+    import fcntl as _fcntl
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    waited = False
+    while True:
+        for i in range(MAX_PARALLEL):
+            f = open(f"/tmp/sijba-cursor-{uid}.slot{i}", "a")
+            try:
+                _fcntl.flock(f, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                if waited:
+                    _log("run slot acquired")
+                return f
+            except OSError:
+                f.close()
+        if not waited:
+            waited = True
+            _log(f"all {MAX_PARALLEL} run slot(s) busy - waiting for another agent's turn to finish")
+            if on_wait:
+                await on_wait()
+        await asyncio.sleep(0.5)
+
+
+def release_run_slot(f) -> None:
+    if f is not None:
+        try:
+            f.close()  # closing drops the flock
+        except OSError:
+            pass
+
+
 # The cursor-agent conversation this project continues. Kept in CONFIG_PATH so a restart of the plugin
 # (or a move to another host together with ~/.cursor/chats/<md5 of the path>/<id>) resumes the same
 # conversation instead of starting a new one. /reset and a failed resume clear it.
@@ -496,12 +536,19 @@ class CursorSession:
     async def send(self, text: str, request_id: int, on_chunk=None) -> dict:
         """One turn. If the CLI's background service dies under it ("This session stopped unexpectedly"),
         the turn is tried once more, resuming the very session the error names - nothing was lost."""
-        result = await self._send_once(text, request_id, on_chunk, first_attempt=True)
-        if result.pop("_retry", False):
-            _log("cursor-agent's background service died during the turn - retrying once")
-            result = await self._send_once(text, request_id, on_chunk, first_attempt=False)
-        result.pop("_retry", None)
-        return result
+        async def _note_wait():
+            if on_chunk:
+                await on_chunk("_[waiting for another agent's turn on this host to finish]_\n")
+        slot = await acquire_run_slot(_note_wait)
+        try:
+            result = await self._send_once(text, request_id, on_chunk, first_attempt=True)
+            if result.pop("_retry", False):
+                _log("cursor-agent's background service died during the turn - retrying once")
+                result = await self._send_once(text, request_id, on_chunk, first_attempt=False)
+            result.pop("_retry", None)
+            return result
+        finally:
+            release_run_slot(slot)
 
     async def _send_once(self, text: str, request_id: int, on_chunk=None, first_attempt: bool = True) -> dict:
         cmd = [CURSOR_CMD, "-p", "--force", "--output-format", "stream-json", "--stream-partial-output"]

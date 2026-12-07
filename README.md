@@ -79,6 +79,14 @@ and exits 1. The plugin then retries the turn **once**, resuming exactly the ses
 start (5s)` alone is only a warning and not treated as a failure. Logs of the service itself:
 `~/.grok/agent-host/daemon-logs/`; `CURSOR_ARGS="--debug-file /tmp/grok-debug.log"` makes the CLI write its own.
 
+## Small hosts: limit parallel turns
+
+Every `cursor-agent` turn needs a few hundred MB (measured: about 250 MB each with the grok-based CLI). On a
+2 GB machine several agents running a turn at once push it into swap and the turns die. Set
+`CURSOR_MAX_PARALLEL=1` (or 2, ...) in the plugin's env file and at most that many turns run at the same time
+on the machine; all plugin processes of the same user share the slots through lock files in `/tmp`, the others
+wait (the channel shows "waiting for another agent's turn"). `0`, the default, means no limit.
+
 ## Cursor CLI requirements
 
 - Cursor must be installed and in PATH (or set `CURSOR_CMD`)
