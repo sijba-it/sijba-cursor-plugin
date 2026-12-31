@@ -35,10 +35,12 @@ import asyncio
 import collections
 import fnmatch
 import fcntl
+import hashlib
 import json
 import os
 import re
 import signal
+import sqlite3
 import sys
 import time
 import urllib.error
@@ -253,6 +255,155 @@ def save_session_id(sid: str | None) -> None:
         _save_config(cfg)
     except OSError as exc:
         _log(f"could not save session id to {CONFIG_PATH}: {exc}")
+
+
+def _cursor_chats_dir() -> Path:
+    digest = hashlib.md5(str(WORK_DIR.resolve()).encode()).hexdigest()
+    return Path.home() / ".cursor" / "chats" / digest
+
+
+def _format_title(text: str) -> str:
+    text = " ".join((text or "").split())
+    if not text:
+        return ""
+    if len(text) > 72:
+        return text[:69] + "…"
+    return text
+
+
+def _short_session_id(sid: str) -> str:
+    sid = sid.strip()
+    return sid if len(sid) <= 12 else sid[:8] + "…"
+
+
+def _format_age(updated_at_ms: int) -> str:
+    try:
+        age_s = max(0, time.time() - updated_at_ms / 1000.0)
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+    if age_s < 90:
+        return f"{int(age_s)}s ago"
+    if age_s < 7200:
+        return f"{int(age_s / 60)}m ago"
+    if age_s < 172800:
+        return f"{int(age_s / 3600)}h ago"
+    return f"{int(age_s / 86400)}d ago"
+
+
+def _cursor_user_text(obj: dict) -> str:
+    content = obj.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            (p.get("text") or "") if isinstance(p, dict) else str(p) for p in content
+        )
+    return ""
+
+
+def _cursor_title_from_store(store_db: Path) -> str:
+    if not store_db.is_file():
+        return ""
+    try:
+        con = sqlite3.connect(f"file:{store_db}?mode=ro", uri=True)
+        for _, data in con.execute("SELECT id, data FROM blobs ORDER BY rowid"):
+            try:
+                obj = json.loads(data)
+            except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+                continue
+            if obj.get("role") != "user":
+                continue
+            text = _cursor_user_text(obj)
+            if not text.strip() or "<user_info>" in text:
+                continue
+            return _format_title(text)
+        row = con.execute("SELECT value FROM meta WHERE key='0'").fetchone()
+        con.close()
+        if row and row[0]:
+            meta = json.loads(bytes.fromhex(row[0]).decode())
+            name = (meta.get("name") or "").strip()
+            if name and name.lower() != "new agent":
+                return _format_title(name)
+    except (sqlite3.Error, OSError, ValueError, UnicodeDecodeError) as exc:
+        _log(f"store.db read failed ({store_db.name}): {exc}")
+    return ""
+
+
+def list_sessions_for_work_dir() -> list[dict]:
+    """Cursor chat sessions for this WORK_DIR, newest first."""
+    chat_root = _cursor_chats_dir()
+    work = str(WORK_DIR.resolve())
+    by_id: dict[str, dict] = {}
+    if chat_root.is_dir():
+        for child in chat_root.iterdir():
+            if not child.is_dir() or not _SESSION_ID_RE.match(child.name):
+                continue
+            meta_path = child / "meta.json"
+            updated_ms = 0
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text())
+                    cwd = meta.get("cwd")
+                    if cwd:
+                        try:
+                            if Path(cwd).resolve() != WORK_DIR.resolve():
+                                continue
+                        except OSError:
+                            if cwd != work:
+                                continue
+                    updated_ms = int(meta.get("updatedAtMs") or meta.get("createdAtMs") or 0)
+                except (json.JSONDecodeError, OSError, ValueError, TypeError):
+                    pass
+            if not updated_ms:
+                try:
+                    updated_ms = int(child.stat().st_mtime * 1000)
+                except OSError:
+                    updated_ms = 0
+            by_id[child.name] = {
+                "session_id": child.name,
+                "title": _cursor_title_from_store(child / "store.db"),
+                "updated_at_ms": updated_ms,
+            }
+    current = saved_session_id()
+    if current and current not in by_id:
+        by_id[current] = {"session_id": current, "title": "", "updated_at_ms": int(time.time() * 1000)}
+    return sorted(by_id.values(), key=lambda s: s["updated_at_ms"], reverse=True)
+
+
+def _find_session_by_arg(arg: str, sessions: list[dict]) -> str | None:
+    arg = arg.strip()
+    if _SESSION_ID_RE.match(arg):
+        for s in sessions:
+            if s["session_id"] == arg:
+                return s["session_id"]
+        return arg
+    low = arg.lower()
+    for s in sessions:
+        sid = s["session_id"]
+        if sid.lower().startswith(low) or low in sid.lower():
+            return sid
+    return None
+
+
+def _session_list_text(sessions: list[dict], current: str | None) -> str:
+    if not sessions:
+        if current:
+            return (
+                f"No sessions on disk under {_cursor_chats_dir()}.\n"
+                f"Current: `{_short_session_id(current)}` (kept in {CONFIG_PATH.name})."
+            )
+        return "No session yet — the next message starts one."
+    lines = ["Sessions for this project (newest first):"]
+    for i, s in enumerate(sessions, start=1):
+        mark = "*" if s["session_id"] == current else " "
+        line = f"{mark}{i}. `{_short_session_id(s['session_id'])}` · {_format_age(s['updated_at_ms'])}"
+        if s.get("title"):
+            line += f" — {s['title']}"
+        lines.append(line)
+    if current and not any(s["session_id"] == current for s in sessions):
+        lines.append(f"\nCurrent (not in list): `{_short_session_id(current)}`")
+    lines.append("\nPick: /session <n> or /session <id>. * = current.")
+    return "\n".join(lines)
 
 
 def current_model() -> str:
@@ -698,14 +849,28 @@ class CursorSession:
         else:
             _log("Cursor session ready (conversation mode)")
 
-    async def reset(self) -> None:
+    async def reset(self) -> str | None:
         """Drop the remembered cursor-agent session id — the next turn omits
         --resume, so cursor-agent starts a brand-new conversation instead of
         continuing the old one."""
+        parked = self.cursor_session_id
         self.cursor_session_id = None
-        save_session_id(None)
+        try:
+            cfg = _load_config()
+            if parked:
+                cfg["parked_session_id"] = parked
+            cfg.pop("session_id", None)
+            _save_config(cfg)
+        except OSError as exc:
+            _log(f"could not save reset state: {exc}")
         save_questions([])
-        _log("Cursor session reset")
+        _log(f"Cursor session reset (parked={parked})")
+        return parked
+
+    def set_session(self, session_id: str) -> None:
+        self.cursor_session_id = session_id
+        save_session_id(session_id)
+        save_questions([])  # an open question belongs to the other conversation
 
     async def kill(self) -> bool:
         """Abort whatever turn is currently running, then reset — same
@@ -1031,6 +1196,7 @@ class PluginClient:
         # envelope_id -> final reply text (resend on redelivery, no re-run).
         self._completed_replies: dict[str, str] = {}
         self._login = CursorLogin()
+        self._session_list: list[dict] = []
 
     async def _login_flow(self, channel_id: str) -> str:
         """Log Cursor in: put the link into the chat, wait for the confirmation. "" = logged in, else the reason.
@@ -1167,6 +1333,9 @@ class PluginClient:
             if killed else
             f"{PROJECT_NAME}: nothing running, session reset anyway."
         )
+        parked = _load_config().get("parked_session_id")
+        if parked:
+            reply += f" Parked session {parked} — use /session to restore it."
         _log(f"killed via /kill (had_running_turn={killed})")
         self._remember_reply(envelope_id, reply)
         await self._reply(channel_id, envelope_id, reply)
@@ -1265,26 +1434,51 @@ class PluginClient:
 
         if cmd == "session":
             arg = rest.strip()
-            sid = self.session.cursor_session_id
+            current = self.session.cursor_session_id
             if not arg:
-                reply = (f"Session {sid} (kept in {CONFIG_PATH.name}, survives restarts). "
-                         f"On another host: cursor-agent --resume {sid}") if sid else \
-                        "No session yet - the next message starts one. /session <id> continues an existing one."
-            elif _SESSION_ID_RE.match(arg):
-                self.session.cursor_session_id = arg
-                save_session_id(arg)
-                save_questions([])
-                reply = f"Session set to {arg} - the next message continues it."
+                self._session_list = list_sessions_for_work_dir()
+                reply = _session_list_text(self._session_list, current)
+            elif arg.isdigit():
+                n = int(arg)
+                if not self._session_list:
+                    self._session_list = list_sessions_for_work_dir()
+                if n < 1 or n > len(self._session_list):
+                    reply = (
+                        f"No session #{n} — run /session to refresh the list "
+                        f"({len(self._session_list)} shown)."
+                    )
+                else:
+                    sid = self._session_list[n - 1]["session_id"]
+                    self.session.set_session(sid)
+                    reply = f"Session set to {sid} — next message continues it."
             else:
-                reply = "Usage: /session [<id>] - the id is a cursor-agent chat id (see `cursor-agent ls`)."
+                if not self._session_list:
+                    self._session_list = list_sessions_for_work_dir()
+                sid = _find_session_by_arg(arg, self._session_list)
+                if not sid and _SESSION_ID_RE.match(arg):
+                    sid = arg
+                if sid:
+                    self.session.set_session(sid)
+                    reply = f"Session set to {sid} — next message continues it."
+                else:
+                    reply = (
+                        f"Unknown session {arg!r}. Run /session for this project's list, "
+                        "or pass a full session id."
+                    )
             self._remember_reply(envelope_id, reply)
             await self._reply(channel_id, envelope_id, reply)
             return True
 
         if cmd == "reset":
-            await self.session.reset()
+            parked = await self.session.reset()
             self.session_started = False
-            reply = f"{PROJECT_NAME} reset — next message starts fresh, no prior context."
+            if parked:
+                reply = (
+                    f"{PROJECT_NAME} reset — parked session {parked}. "
+                    f"Next message starts fresh. Use /session to restore {parked} or pick another."
+                )
+            else:
+                reply = f"{PROJECT_NAME} reset — next message starts fresh, no prior context."
             self._remember_reply(envelope_id, reply)
             await self._reply(channel_id, envelope_id, reply)
             return True
@@ -1295,7 +1489,7 @@ class PluginClient:
             # handled above, locally, precisely because passing it straight
             # through would hit this same hang.
             reply = (
-                "Unsupported here: /archive, /pause, /reset, /kill, /session [id], /model [name], /login, /log [n]. "
+                "Unsupported here: /archive, /pause, /reset, /kill, /session [n|id], /model [name], /login, /log [n]. "
                 "Anything else — just plain text."
             )
             self._remember_reply(envelope_id, reply)
