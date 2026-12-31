@@ -42,6 +42,7 @@ In-channel commands (handled locally, never reach the `cursor-agent` CLI):
   `cursor-agent` chat id, see `cursor-agent ls`). The id is kept in `WORK_DIR/.cursor-agent.json`, so the
   conversation survives a restart of the plugin; `/reset` and a failed resume clear it. To move an agent to
   another host copy `~/.cursor/chats/<md5 of the project path>/<id>` and the project folder, then `/session <id>`.
+- `/login` — log Cursor in again, see "Login" below.
 - `/log [n]` — last `n` (default 10) of this process's own log lines.
 - `/model [name]` — one command for everything:
   - `/model` — current model + an overview of the account's models by family
@@ -102,6 +103,14 @@ A turn is stopped when the CLI goes **quiet**, not for being long: an agent legi
 (installing packages, building a model). `CURSOR_IDLE_TIMEOUT` (default 1200 s) is the time without any output
 from the CLI, `CURSOR_MAX_TURN` (default 14400 s) a hard cap on one turn. Before, every turn was cut off after a
 flat 600 s. After a timeout the conversation is kept: just send a message to continue.
+
+## Login
+
+The Cursor login expires after 60 days. When a turn fails because of that, the plugin runs `cursor-agent login` itself,
+posts the link into the channel, waits up to 15 minutes for the confirmation in the browser and then answers the
+message that had failed. The conversation is kept. Nothing happens before a message arrives.
+One login counts for all Cursor projects of the user. `/kill` cancels the waiting, `/login` starts a login by hand. Whoever opens the
+link decides which Cursor account is used, so keep the channel to trusted people.
 
 ## Cursor CLI requirements
 

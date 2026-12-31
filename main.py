@@ -153,6 +153,77 @@ _RESUME_ID_RE = re.compile(r"--resume[ =]+([A-Za-z0-9_-]{8,64})")
 _SESSION_BUSY_RE = re.compile(r"open in another \w+ process \(pid (\d+)\)")
 BUSY_WAIT_SECONDS = int(os.environ.get("CURSOR_BUSY_WAIT", "900") or 900)
 
+# The CLI's login expires (after 60 days). `cursor-agent status` still says "logged in" then, so only the failed
+# turn itself is a reliable sign.
+_AUTH_REQUIRED_RE = re.compile(r"Authentication required|run '[\w-]*agent login'", re.IGNORECASE)
+_LOGIN_URL_RE = re.compile(r"https://(?:[\w-]+\.)*cursor\.com/\S*login\S*(?=\s)", re.IGNORECASE)  # (?=\s): complete
+LOGIN_TIMEOUT_SECONDS = 900
+LOGIN_URL_SECONDS = 30
+
+
+class CursorLogin:
+    """`cursor-agent login`: prints a link and waits until it was confirmed in a browser (no code to paste)."""
+
+    def __init__(self) -> None:
+        self.proc: asyncio.subprocess.Process | None = None
+        self.running = False
+        self.cancelled = False
+
+    def cancel(self) -> bool:
+        if not self.running:
+            return False
+        self.cancelled = True
+        if self.proc and self.proc.returncode is None:
+            self.proc.kill()
+        return True
+
+    async def run(self, on_url) -> str:
+        """Returns "" when logged in, else the reason why not. `on_url(url)` is awaited once with the link."""
+        self.running, self.cancelled = True, False
+        try:
+            return await self._login(on_url)
+        except OSError as exc:
+            return str(exc)
+        finally:
+            self.running = False
+
+    async def _login(self, on_url) -> str:
+        proc = self.proc = await asyncio.create_subprocess_exec(
+            CURSOR_CMD, "login",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            env={**_agent_env(), "NO_OPEN_BROWSER": "1"},
+        )
+        out, url = "", ""
+        deadline = time.monotonic() + LOGIN_URL_SECONDS
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(4096), max(0.1, deadline - time.monotonic()))
+                except asyncio.TimeoutError:
+                    return "the link was not confirmed in time" if url else "cursor-agent login printed no link"
+                out += chunk.decode(errors="replace")
+                m = None if url else _LOGIN_URL_RE.search(out)
+                if m:
+                    url = m.group(0)
+                    deadline = time.monotonic() + LOGIN_TIMEOUT_SECONDS
+                    _log("login: link shown, waiting for the confirmation")
+                    await on_url(url)
+                if not chunk:
+                    break
+            code = await proc.wait()
+            if self.cancelled:
+                return "cancelled"
+            if code == 0:
+                _log("login: logged in")
+                return ""
+            tail = _LOGIN_URL_RE.sub("<link>", out).strip().splitlines()[-3:]
+            return " ".join(tail)[:300] or f"cursor-agent login exited {code}"
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            self.proc = None
+
 
 def _pid_alive(pid: int) -> bool:
     try:
@@ -693,12 +764,17 @@ class CursorSession:
                 f"cached={_fmt_tokens(usage.get('cacheReadTokens', 0))} out={_fmt_tokens(usage.get('outputTokens', 0))}"
             )
 
-            # cursor-agent failed (login expired, quota, crash, broken
+            # cursor-agent failed (quota, crash, broken
             # --resume, ...): it exits non-zero and emits no `result`, so
             # `final_text` stays empty. Surface the real error to the channel
             # instead of a mystifying "(no output)", and drop the session id so
             # the next turn starts clean rather than re-resuming a bad state.
             if proc.returncode != 0 and not final_text:
+                if _AUTH_REQUIRED_RE.search(stderr_text):
+                    # nothing wrong with the conversation: keep it, the caller logs in and repeats the turn
+                    _log("Cursor is not logged in - conversation kept")
+                    return {"_auth": True, "text": "Error: Cursor is not logged in. Send /login for a login link.",
+                            "request_id": request_id}
                 busy = _SESSION_BUSY_RE.search(stderr_text)
                 if busy:
                     pid = int(busy.group(1))
@@ -830,6 +906,15 @@ class PluginClient:
         self._inflight: dict[str, asyncio.Event] = {}
         # envelope_id -> final reply text (resend on redelivery, no re-run).
         self._completed_replies: dict[str, str] = {}
+        self._login = CursorLogin()
+
+    async def _login_flow(self, channel_id: str) -> str:
+        """Log Cursor in: put the link into the chat, wait for the confirmation. "" = logged in, else the reason.
+        The link goes out as a post: a reply would close the message that is still to be answered."""
+        async def _show(url: str) -> None:
+            await self._post_answer(channel_id, "🔑 Cursor needs to log in. Open this link and confirm with your Cursor "
+                                                f"account - I continue by myself afterwards:\n{url}")
+        return await self._login.run(_show)
 
     async def connect(self):
         ws_url = SIJBA_URL.replace("https://", "wss://").replace("http://", "ws://")
@@ -946,6 +1031,11 @@ class PluginClient:
         immediately against a running turn instead of waiting behind it."""
         channel_id = msg["channel"]
         envelope_id = msg["payload"]["envelope_id"]
+        if self._login.cancel():  # only the login was waiting: the conversation stays
+            reply = f"{PROJECT_NAME}: login cancelled."
+            self._remember_reply(envelope_id, reply)
+            await self._reply(channel_id, envelope_id, reply)
+            return
         killed = await self.session.kill()
         self.session_started = False
         reply = (
@@ -1042,6 +1132,13 @@ class PluginClient:
             await self.ws.close()
             return True
 
+        if cmd == "login":
+            problem = await self._login_flow(channel_id)
+            reply = f"❌ Cursor login failed: {problem}" if problem else "✅ Cursor is logged in."
+            self._remember_reply(envelope_id, reply)
+            await self._reply(channel_id, envelope_id, reply)
+            return True
+
         if cmd == "session":
             arg = rest.strip()
             sid = self.session.cursor_session_id
@@ -1073,7 +1170,7 @@ class PluginClient:
             # handled above, locally, precisely because passing it straight
             # through would hit this same hang.
             reply = (
-                "Unsupported here: /archive, /pause, /reset, /kill, /session [id], /model [name], /log [n]. "
+                "Unsupported here: /archive, /pause, /reset, /kill, /session [id], /model [name], /login, /log [n]. "
                 "Anything else — just plain text."
             )
             self._remember_reply(envelope_id, reply)
@@ -1157,6 +1254,13 @@ class PluginClient:
         response: dict = {}
         try:
             response = await self.session.send(text, request_id=self._request_id, on_chunk=_on_chunk)
+            if response.get("_auth"):
+                problem = await self._login_flow(channel_id)
+                if problem:
+                    response["text"] = (f"❌ Cursor login failed: {problem}. Your message was not processed, the "
+                                        "conversation is kept - send it again for a new link.")
+                else:
+                    response = await self.session.send(text, request_id=self._request_id, on_chunk=_on_chunk)
             reply_text = response.get("text", "")
         except Exception as exc:
             reply_text = f"Error: {exc}"
