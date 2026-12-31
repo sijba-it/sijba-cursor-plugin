@@ -104,6 +104,13 @@ A turn is stopped when the CLI goes **quiet**, not for being long: an agent legi
 from the CLI, `CURSOR_MAX_TURN` (default 14400 s) a hard cap on one turn. Before, every turn was cut off after a
 flat 600 s. After a timeout the conversation is kept: just send a message to continue.
 
+## Questions of the agent
+
+When the agent asks a question (its AskQuestion tool), headless Cursor would skip it and let the agent guess. The plugin
+stops the turn there instead (tool calls running in parallel finish first), and posts the question with numbered
+options as the reply. The next message is the answer: a number (`2`), with several questions `1a, 2b`, or free text.
+It continues the same conversation. No process runs while waiting, and the open question survives a plugin restart.
+
 ## Login
 
 The Cursor login expires after 60 days. When a turn fails because of that, the plugin runs `cursor-agent login` itself,

@@ -590,6 +590,94 @@ def _todo_progress(todos: dict, args: dict) -> str | None:
         return f"todo {done}/{total} ▶ {' · '.join(active)[:140]}"
     return f"todo {done}/{total}" + (" ✓ all done" if total and done == total else "")
 
+# ---- questions of the agent: shown as a normal chat message, answered by the user's next message ----
+
+def _norm_questions(raw) -> list[dict]:
+    """The questions of a question tool call as [{"q", "multi", "options": [[label, description], ...]}]."""
+    out = []
+    for q in raw if isinstance(raw, list) else []:
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("prompt") or q.get("question") or "").strip()
+        options = [[str(o.get("label") or o.get("id") or "").strip(), str(o.get("description") or "").strip()]
+                   for o in q.get("options") or [] if isinstance(o, dict)]
+        if text:
+            out.append({"q": text, "multi": bool(q.get("allowMultiple") or q.get("multiSelect")), "options": options[:26]})
+    return out
+
+
+def _format_questions(questions: list[dict]) -> str:
+    several = len(questions) > 1
+    blocks = []
+    for n, q in enumerate(questions, 1):
+        lines = [f"❓ **{f'{n}. ' if several else ''}{q['q']}**" + (" (several possible)" if q["multi"] else "")]
+        for i, (label, desc) in enumerate(q["options"]):
+            key = f"**{n}{chr(97 + i)}**" if several else f"**{i + 1}**"
+            lines.append(f"- {key} {label}" + (f" – {desc}" if desc and desc != label else ""))
+        blocks.append("\n".join(lines))
+    if any(q["options"] for q in questions):
+        blocks.append("_Reply with " + ("e.g. `1a, 2b`" if several else "the number") + " or in your own words._")
+    return "\n\n".join(blocks)
+
+
+def _picked_options(questions: list[dict], text: str) -> list[str] | None:
+    """The labels a short reply like "2" or "1a, 2bc" stands for, one entry per question; None if it is free text."""
+    text = text.strip().lower().rstrip(".)")
+    picks: dict[int, list[int]] = {}
+    if len(questions) == 1:
+        if not re.fullmatch(r"\d+(?:[\s,;+]+\d+)*", text):
+            return None
+        picks[0] = [int(n) - 1 for n in re.findall(r"\d+", text)]
+    else:
+        if not re.fullmatch(r"\d+\s?[a-z]+(?:[\s,;+]+\d+\s?[a-z]+)*", text):
+            return None
+        for n, letters in re.findall(r"(\d+)\s?([a-z]+)", text):
+            picks.setdefault(int(n) - 1, []).extend(ord(c) - 97 for c in letters)
+    out = ["(not answered)"] * len(questions)
+    for n, chosen in picks.items():
+        if not 0 <= n < len(questions) or (len(chosen) > 1 and not questions[n]["multi"]):
+            return None
+        options = questions[n]["options"]
+        if any(not 0 <= c < len(options) for c in chosen):
+            return None
+        out[n] = ", ".join(options[c][0] for c in chosen)
+    return out
+
+
+def _answer_prompt(questions: list[dict], text: str) -> str:
+    """What the agent gets to read when the user replied `text` to its questions."""
+    picked = _picked_options(questions, text)
+    if picked is None:
+        asked = " / ".join(q["q"] for q in questions)
+        return f"{text}\n\n(This is my reply to the question you asked me: {asked} - do not ask it again.)"
+    lines = "\n".join(f"- {q['q']} → {a}" for q, a in zip(questions, picked))
+    return (f"You asked me with your question tool, here are my answers:\n{lines}\n\n"
+            "The questions are settled, do not ask them again. Continue with what comes after them and do not repeat "
+            "finished steps.")
+
+
+# In headless mode the CLI rejects the agent's question itself within milliseconds ("Questions skipped by the user") and
+# the agent goes on guessing. So the turn is stopped there, and the user's answer resumes the conversation. Tool calls of
+# the same step may be announced a moment after the question and are allowed to finish first.
+_ASK_SETTLE_SECONDS = 0.7
+
+
+def saved_questions() -> list[dict]:
+    q = _load_config().get("question")
+    return q if isinstance(q, list) else []
+
+
+def save_questions(questions: list[dict]) -> None:
+    try:
+        cfg = _load_config()
+        if questions:
+            cfg["question"] = questions
+        elif cfg.pop("question", None) is None:
+            return
+        _save_config(cfg)
+    except OSError as exc:
+        _log(f"could not save the open question to {CONFIG_PATH}: {exc}")
+
 
 class CursorSession:
     """One sijba channel's ongoing Cursor conversation.
@@ -616,6 +704,7 @@ class CursorSession:
         continuing the old one."""
         self.cursor_session_id = None
         save_session_id(None)
+        save_questions([])
         _log("Cursor session reset")
 
     async def kill(self) -> bool:
@@ -670,9 +759,14 @@ class CursorSession:
             think_buf: list[str] = []   # reasoning of the grok-based CLI, shown as one short line per block
             msg_text = ""               # text streamed so far for the current assistant message
             todos: dict = {}            # the agent's task list, to show which step is in progress
+            said = ""                   # everything the agent wrote in this turn
+            questions: list[dict] = []  # what the agent asked the user in this turn
+            asked_at = 0.0
+            open_calls: set[str] = set()
+            sid_seen = ""
 
             async def _pump_stdout() -> None:
-                nonlocal final_text, model, usage, last_output, msg_text
+                nonlocal final_text, model, usage, last_output, msg_text, said, asked_at, sid_seen
                 async for line in _iter_json_lines(proc.stdout):
                     last_output = time.monotonic()
                     try:
@@ -680,6 +774,18 @@ class CursorSession:
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         continue
                     etype = event.get("type")
+                    sid_seen = event.get("session_id") or sid_seen
+                    if etype == "tool_call" and event.get("call_id"):
+                        (open_calls.add if event.get("subtype") == "started" else open_calls.discard)(event["call_id"])
+                    if etype == "interaction_query" and event.get("subtype") == "request":
+                        ask = (event.get("query") or {}).get("askQuestionInteractionQuery") or {}
+                        new = _norm_questions((ask.get("args") or {}).get("questions"))
+                        if new:
+                            questions.extend(new)
+                            asked_at = time.monotonic()
+                        continue
+                    if questions and etype in ("assistant", "thinking"):
+                        continue  # guesses made without the answer
                     if etype == "system" and event.get("subtype") == "init":
                         model = event.get("model", model)
                     elif etype == "assistant":
@@ -694,6 +800,7 @@ class CursorSession:
                                 msg_text = ""   # the complete message again after its pieces (grok-based CLI)
                                 continue
                             msg_text += delta
+                            said += delta
                             if on_chunk:
                                 await on_chunk(_truncate(delta))
                     elif etype == "thinking":
@@ -706,7 +813,10 @@ class CursorSession:
                                 await on_chunk(f"\n_[thinking: {thought[:240]}{'…' if len(thought) > 240 else ''}]_\n")
                     elif etype == "tool_call" and event.get("subtype") == "started":
                         msg_text = ""
+                        said = said.rstrip() + "\n\n" if said.strip() else ""
                         tool_call = event.get("tool_call") or {}
+                        if "askQuestionToolCall" in tool_call:
+                            continue
                         fname, fargs = _function_call(tool_call)
                         if fname == "todo_write":
                             note = _todo_progress(todos, fargs)
@@ -739,11 +849,16 @@ class CursorSession:
             started = time.monotonic()
             why = ""
             while True:
-                done, _ = await asyncio.wait({pump}, timeout=_POLL_SECONDS)
+                done, _ = await asyncio.wait({pump}, timeout=0.2)
                 if done:
                     pump.result()
                     break
                 now = time.monotonic()
+                if questions and not open_calls and now - asked_at >= _ASK_SETTLE_SECONDS:
+                    proc.kill()  # nothing else is running: stop here, the answer resumes the conversation
+                    pump.cancel()
+                    await asyncio.gather(pump, return_exceptions=True)
+                    break
                 if now - last_output > IDLE_TIMEOUT:
                     why = f"no output for {IDLE_TIMEOUT}s"
                     break
@@ -763,6 +878,15 @@ class CursorSession:
                 f"usage model={model} in={_fmt_tokens(usage.get('inputTokens', 0))} "
                 f"cached={_fmt_tokens(usage.get('cacheReadTokens', 0))} out={_fmt_tokens(usage.get('outputTokens', 0))}"
             )
+
+            if questions:
+                if sid_seen and sid_seen != self.cursor_session_id:
+                    self.cursor_session_id = sid_seen
+                    save_session_id(sid_seen)
+                save_questions(questions)
+                _log(f"the agent asked {len(questions)} question(s) - waiting for the user's answer")
+                return {"text": _truncate(f"{said.strip()}\n\n{_format_questions(questions)}".strip()),
+                        "request_id": request_id, "model": model, "usage": usage}
 
             # cursor-agent failed (quota, crash, broken
             # --resume, ...): it exits non-zero and emits no `result`, so
@@ -1149,6 +1273,7 @@ class PluginClient:
             elif _SESSION_ID_RE.match(arg):
                 self.session.cursor_session_id = arg
                 save_session_id(arg)
+                save_questions([])
                 reply = f"Session set to {arg} - the next message continues it."
             else:
                 reply = "Usage: /session [<id>] - the id is a cursor-agent chat id (see `cursor-agent ls`)."
@@ -1251,6 +1376,10 @@ class PluginClient:
         _log(f"handling envelope={envelope_id} text={text[:120]!r}")
         self._request_id += 1
         start_epoch = self._epoch  # connection this turn started on
+        questions = saved_questions()
+        if questions:
+            text = _answer_prompt(questions, text)
+            save_questions([])
         response: dict = {}
         try:
             response = await self.session.send(text, request_id=self._request_id, on_chunk=_on_chunk)
@@ -1262,6 +1391,8 @@ class PluginClient:
                 else:
                     response = await self.session.send(text, request_id=self._request_id, on_chunk=_on_chunk)
             reply_text = response.get("text", "")
+            if questions and response.get("_auth"):
+                save_questions(questions)  # the answer did not reach the agent: the question is still open
         except Exception as exc:
             reply_text = f"Error: {exc}"
 
